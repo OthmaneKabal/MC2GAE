@@ -67,3 +67,6 @@ masking_study/**/*.jsonl
 baseline_experiments/runs/
 baseline_experiments/*.csv
 baseline_experiments/*.jsonl
+
+# Final thesis runs are generated on the training servers.
+final_thesis_output/

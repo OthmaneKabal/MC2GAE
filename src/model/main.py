@@ -19,6 +19,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'd
 # Imports locaux (sans le préfixe src.)
 from train_optimize_parms import train_GAE, train_Contrastive, train_X_reconstruction, train_GraphMAE_X_reconstruction, train_DisMult, train_DisMult_with_onto, train_Double_Reconstruction, train_Contrastive
 from Dismult import DistMultDecoder
+from ComplEx import ComplExDecoder
 from GCNDecoder import GCNDecoder
 from GCNEncoder import GCNEncoder
 from GATDecoder import GATDecoder
@@ -37,6 +38,22 @@ from config import config
 from utils.utils import set_seed
 import copy
 from data_augmentation import relation_based_edge_dropping_balanced, random_edge_dropping, view_partial_features_masking
+
+
+def _relation_decoder_name():
+    name = str(config.get("recons_r_decoder", "DistMult"))
+    normalized = name.lower()
+    if normalized == "distmult":
+        return "DistMult"
+    if normalized == "complex":
+        return "ComplEx"
+    raise ValueError("recons_r_decoder must be one of: DistMult, ComplEx")
+
+
+def _build_relation_decoder(num_relations, embedding_dim):
+    name = _relation_decoder_name()
+    decoder_class = DistMultDecoder if name == "DistMult" else ComplExDecoder
+    return decoder_class(num_relations, embedding_dim)
 
 # Initialisation des seeds pour reproductibilité
 def _seed_values(seed_config):
@@ -75,8 +92,14 @@ if not _wandb_disabled:
             wandb.require("legacy-service")
         except Exception as exc:
             print(f"wandb.require('legacy-service') skipped: {exc}")
-    if os.environ.get("WANDB_MODE", "").lower() != "offline":
-        wandb.login(key="c278e62d2025b60ff8b984a40f7b62b697f9b4fd", relogin=True)
+    if os.environ.get("WANDB_MODE", "").lower() not in ("offline", "disabled"):
+        # The API key comes from WANDB_API_KEY or from the credentials stored by
+        # a one-time ``wandb login``; it must not be written in the code.
+        _wandb_api_key = os.environ.get("WANDB_API_KEY")
+        if _wandb_api_key:
+            wandb.login(key=_wandb_api_key, relogin=True)
+        else:
+            wandb.login()
 
 
 def _prepare_domain_range_tensors(constraints_path, kg_gdp, onto_gdp, device):
@@ -871,6 +894,7 @@ def main():
 
         elif task in ("Recons_R", "Recons_R_with_onto"):
             use_onto = task == "Recons_R_with_onto"
+            relation_decoder_name = _relation_decoder_name()
             recons_r_mode = config.get("recons_r_training_mode")
             if removed_edge_indices is None:
                 if recons_r_mode == "random_static_masked_only":
@@ -893,8 +917,8 @@ def main():
                         for num_bases in config["hyperparams_grid"]["num_bases"]:
                             encoder = RGCNEncoder(data, out_channels, config["num_layers"], num_bases,
                                               message_sens=msg_sens).to(device)
-                            run_name = f"{task}_bases-{num_bases}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_Dismult"
-                            file_name = f"{task}_bases-{num_bases}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_Dismult"
+                            run_name = f"{task}_bases-{num_bases}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_{relation_decoder_name}"
+                            file_name = f"{task}_bases-{num_bases}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_{relation_decoder_name}"
                             run_config = {
                                 "device": config["device"],
                                 "num_layers": 2,
@@ -930,7 +954,7 @@ def main():
                                 "soft_type_top_k": config.get("soft_type_top_k"),
                                 "soft_type_temperature": config.get("soft_type_temperature"),
                                 "encoders": encoder_,
-                                "decoders": "DisMult",
+                                "decoders": relation_decoder_name,
                                 "message_sens": msg_sens
                             }
 
@@ -940,14 +964,16 @@ def main():
                                 config=run_config,
                                 settings=wandb.Settings(start_method="thread")
                             )
-                            r_decoder = DistMultDecoder(data.num_recons_edge_types, out_channels[-1])
+                            r_decoder = _build_relation_decoder(data.num_recons_edge_types, out_channels[-1])
                             autoencoder = MRGAE(encoder,x_decoder = None, r_decoder= r_decoder).to(device)
                             onto_r_decoder = None
                             relation_projector = None
                             core_projector = None
                             optimizer_params = list(autoencoder.parameters())
                             if use_onto:
-                                onto_r_decoder = DistMultDecoder(int(onto_data.edge_type.max().item()) + 1, out_channels[-1]).to(device)
+                                onto_r_decoder = _build_relation_decoder(
+                                    int(onto_data.edge_type.max().item()) + 1, out_channels[-1]
+                                ).to(device)
                                 optimizer_params += list(onto_r_decoder.parameters())
                                 if kg_relation_align_ids is not None and config.get("lambda_align", 0) != 0:
                                     relation_projector = torch.nn.Linear(out_channels[-1], out_channels[-1]).to(device)
@@ -1085,8 +1111,8 @@ def main():
                             raise ValueError("Invalid encoder type!")
 
 
-                        run_name = f"{task}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_Dismult"
-                        file_name = f"{task}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_Dismult"
+                        run_name = f"{task}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_{relation_decoder_name}"
+                        file_name = f"{task}_channels_{'-'.join(map(str, out_channels))}_enc-{encoder_}_{relation_decoder_name}"
                         run_config = {
                             "device": config["device"],
                             "num_layers": 2,
@@ -1121,7 +1147,7 @@ def main():
                             "soft_type_top_k": config.get("soft_type_top_k"),
                             "soft_type_temperature": config.get("soft_type_temperature"),
                             "encoders": encoder_,
-                            "decoders": "DisMult",
+                            "decoders": relation_decoder_name,
                             "message_sens": msg_sens
                         }
 
@@ -1131,14 +1157,16 @@ def main():
                             config=run_config,
                             settings=wandb.Settings(start_method="thread")
                         )
-                        r_decoder = DistMultDecoder(data.num_recons_edge_types, out_channels[-1])
+                        r_decoder = _build_relation_decoder(data.num_recons_edge_types, out_channels[-1])
                         autoencoder = MRGAE(encoder, x_decoder=None, r_decoder=r_decoder).to(device)
                         onto_r_decoder = None
                         relation_projector = None
                         core_projector = None
                         optimizer_params = list(autoencoder.parameters())
                         if use_onto:
-                            onto_r_decoder = DistMultDecoder(int(onto_data.edge_type.max().item()) + 1, out_channels[-1]).to(device)
+                            onto_r_decoder = _build_relation_decoder(
+                                int(onto_data.edge_type.max().item()) + 1, out_channels[-1]
+                            ).to(device)
                             optimizer_params += list(onto_r_decoder.parameters())
                             if kg_relation_align_ids is not None and config.get("lambda_align", 0) != 0:
                                 relation_projector = torch.nn.Linear(out_channels[-1], out_channels[-1]).to(device)

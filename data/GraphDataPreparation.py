@@ -550,8 +550,140 @@ class GraphDataPreparation:
 
 
     def prepare_graph_with_type(self):
+        cache_path = self._graph_cache_path()
+        if cache_path is not None and os.path.exists(cache_path):
+            try:
+                graph = self._load_graph_cache(cache_path)
+                print(f"[GraphCache] loaded prepared graph from {cache_path}", flush=True)
+                return graph
+            except Exception as exc:  # corrupt/incompatible cache: rebuild it
+                print(f"[GraphCache] ignoring unreadable cache {cache_path}: {exc!r}", flush=True)
         self.build_networkx_graph_type()
-        return self.build_torch_geometric_data_with_types()
+        graph = self.build_torch_geometric_data_with_types()
+        if cache_path is not None:
+            try:
+                self._save_graph_cache(cache_path, graph)
+                print(f"[GraphCache] saved prepared graph to {cache_path}", flush=True)
+            except Exception as exc:
+                print(f"[GraphCache] could not save cache {cache_path}: {exc!r}", flush=True)
+        return graph
+
+    # ------------------------------------------------------------------
+    # Prepared-graph cache.
+    #
+    # Building the typed graph (JSON -> NetworkX -> PyG) is deterministic, so
+    # its result is stored once per (KG file, embedding files, options, build
+    # code) and reloaded by later runs.  Set MC2GAE_GRAPH_CACHE=0 to disable.
+    # ------------------------------------------------------------------
+    _GRAPH_CACHE_FORMAT = 1
+
+    @staticmethod
+    def _file_fingerprint(path):
+        stat = os.stat(path)
+        return [os.path.abspath(path), stat.st_size, stat.st_mtime_ns]
+
+    def _effective_embedding_paths(self):
+        """Embedding files ``_resolve_embeddings`` would load, or None if it
+        would have to generate them (no cache in that case)."""
+        edges_ok = self._path_exists(self.edges_embd_path) if self.edges_embd_path else True
+        if self._path_exists(self.entities_embd_path) and edges_ok:
+            return self.entities_embd_path, self.edges_embd_path
+        entities_path, edges_path = self._default_embedding_paths()
+        if self._path_exists(entities_path) and self._path_exists(edges_path):
+            return entities_path, edges_path
+        return None
+
+    def _graph_cache_path(self):
+        if os.environ.get("MC2GAE_GRAPH_CACHE", "1").strip().lower() in ("0", "false", "no", "off"):
+            return None
+        if not self._path_exists(self.kg_path):
+            return None
+        embedding_paths = self._effective_embedding_paths()
+        if embedding_paths is None:
+            return None
+        import hashlib
+        import inspect
+        import json
+
+        entities_path, edges_path = embedding_paths
+        build_source = "".join(
+            inspect.getsource(function)
+            for function in (
+                GraphDataPreparation.remove_self_loops_from_json,
+                GraphDataPreparation._as_bool,
+                GraphDataPreparation._resolve_embeddings,
+                GraphDataPreparation.build_networkx_graph_type,
+                GraphDataPreparation.build_torch_geometric_data_with_types,
+            )
+        )
+        key = {
+            "format": self._GRAPH_CACHE_FORMAT,
+            "kg": self._file_fingerprint(self.kg_path),
+            "entities": self._file_fingerprint(entities_path),
+            "edges": self._file_fingerprint(edges_path) if edges_path else None,
+            "is_directed": bool(self.is_directed),
+            "with_self_loop": bool(self.with_self_loop),
+            "build_code": hashlib.sha256(build_source.encode("utf-8")).hexdigest(),
+            "torch": torch.__version__,
+        }
+        digest = hashlib.sha256(json.dumps(key, sort_keys=True).encode("utf-8")).hexdigest()[:24]
+        cache_dir = os.environ.get("MC2GAE_GRAPH_CACHE_DIR") or os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "outputs", "graph_cache"
+        )
+        kg_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.path.splitext(os.path.basename(self.kg_path))[0])
+        return os.path.join(cache_dir, f"{kg_name}__{digest}.pt")
+
+    def _save_graph_cache(self, cache_path, graph):
+        store = {key: value for key, value in graph.items()}
+        edge_attr = store.get("edge_attr")
+        relation_attr = None
+        if edge_attr is not None and graph.edge_type.numel() > 0:
+            # edge_attr[i] is the embedding of the predicate of edge i, so it can
+            # be stored once per relation.  Only used if it reproduces the
+            # original tensor exactly.
+            edge_type = graph.edge_type.detach().cpu()
+            num_types = int(edge_type.max()) + 1
+            first_edge = torch.full((num_types,), -1, dtype=torch.long)
+            positions = torch.arange(edge_type.numel(), dtype=torch.long)
+            first_edge.scatter_reduce_(0, edge_type, positions, reduce="amin", include_self=False)
+            if bool((first_edge >= 0).all()):
+                table = edge_attr[first_edge.to(edge_attr.device)]
+                if torch.equal(table[graph.edge_type.to(edge_attr.device)], edge_attr):
+                    relation_attr = table
+                    store["edge_attr"] = None
+        payload = {
+            "format": self._GRAPH_CACHE_FORMAT,
+            "store": store,
+            "relation_attr": relation_attr,
+            "nodes_index": self.nodes_index,
+            "predicate_to_id": self.predicate_to_id,
+            "old_predicate_to_id": getattr(self, "old_predicate_to_id", {}),
+            "entities_embd_path": self.entities_embd_path,
+            "edges_embd_path": self.edges_embd_path,
+        }
+        os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+        temporary = f"{cache_path}.{os.getpid()}.tmp"
+        torch.save(payload, temporary)
+        os.replace(temporary, cache_path)  # atomic: parallel workers never see a partial file
+
+    def _load_graph_cache(self, cache_path):
+        # Tensors come back on the device they were saved from (the embedding
+        # pickles may hold CUDA tensors), exactly as a fresh build would give.
+        payload = torch.load(cache_path, weights_only=False)
+        if payload.get("format") != self._GRAPH_CACHE_FORMAT:
+            raise ValueError("cache format mismatch")
+        store = dict(payload["store"])
+        relation_attr = payload["relation_attr"]
+        if relation_attr is not None:
+            store["edge_attr"] = relation_attr[store["edge_type"].to(relation_attr.device)]
+        self.nodes_index = payload["nodes_index"]
+        self.predicate_to_id = payload["predicate_to_id"]
+        self.old_predicate_to_id = payload["old_predicate_to_id"]
+        self.entities_embd_path = payload["entities_embd_path"]
+        self.edges_embd_path = payload["edges_embd_path"]
+        self.nxGraph = None  # not rebuilt: the training pipeline only uses the PyG graph
+        self.built_graph = Data(**store)
+        return self.built_graph
 
     def get_list_indexes(self, list):
         """

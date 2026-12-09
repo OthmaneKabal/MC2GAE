@@ -44,6 +44,7 @@ ENCODERS = [
     "GCN",
 ]
 RGCN_BASES = [5, 10, 30]
+RELATION_DECODERS = ("DistMult", "ComplEx")
 
 BIOMEDICAL_CORE_CONCEPTS = [
     "Body Part, Organ, or Organ Component",
@@ -63,7 +64,7 @@ GRAPHS = {
         "gs_path": "data/UMLS/common_nodes.xlsx",
         "embedding_dir": "biomed_cg",
         "core_concepts": BIOMEDICAL_CORE_CONCEPTS,
-        "splits_dir": "data/UMLS/splits/umls_kg_splits",
+        "splits_dir": "data/UMLS/splits",
     },
     "biomed_noisy": {
         "dataset": "biomed_tdg",
@@ -71,7 +72,7 @@ GRAPHS = {
         "gs_path": "data/UMLS/common_nodes.xlsx",
         "embedding_dir": "biomed_tdg",
         "core_concepts": BIOMEDICAL_CORE_CONCEPTS,
-        "splits_dir": "data/UMLS/splits/umls_kg_splits",
+        "splits_dir": "data/UMLS/splits",
     },
     "dbpedia_clean": {
         "dataset": "DBpedia_174_clean_kg",
@@ -108,6 +109,13 @@ def parse_args():
     parser.add_argument("--hidden-sizes", nargs="+", type=int, default=HIDDEN_SIZES)
     parser.add_argument("--seeds", nargs="+", type=int, default=SEEDS)
     parser.add_argument("--rgcn-bases", nargs="+", type=int, default=RGCN_BASES)
+    parser.add_argument(
+        "--relation-decoders",
+        nargs="+",
+        choices=RELATION_DECODERS,
+        default=["DistMult"],
+        help="Relation decoders used by recons_r; other tasks ignore this option.",
+    )
     parser.add_argument("--num-epochs", type=int, default=50)
     parser.add_argument("--batch-size", type=int, default=1024)
     parser.add_argument("--linear-probe-batch-size", type=int, default=256)
@@ -122,6 +130,30 @@ def parse_args():
         help="Use the measured graph-specific fanout instead of --num-neighbors.",
     )
     parser.add_argument("--dropout", type=float, default=0.2)
+    parser.add_argument(
+        "--recons-x-feature-masking",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Mask input features for Recons_X (use --no-recons-x-feature-masking for full reconstruction).",
+    )
+    parser.add_argument(
+        "--contrastive-edge-drop-rate",
+        type=float,
+        default=0.0,
+        help="Fraction of edges removed by balanced relation-aware corruption for Contrastive.",
+    )
+    parser.add_argument(
+        "--contrastive-feature-mask-rate",
+        type=float,
+        default=0.3,
+        help="Maximum per-node feature masking rate for the first contrastive view.",
+    )
+    parser.add_argument(
+        "--export-best-predictions",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Export typing predictions for the best-loss and best-accuracy states.",
+    )
     parser.add_argument("--plm-model", default="sentence-transformers/all-MiniLM-L6-v2")
     parser.add_argument("--embedding-tag", default="sentence-transformers_all-MiniLM-L6-v2")
     parser.add_argument("--wandb-project", default="GSSL_Dual_Graph_Baselines")
@@ -172,6 +204,49 @@ def parse_args():
         default=1.0,
         help="Resource sampling interval used by --profile-efficiency.",
     )
+    parser.add_argument(
+        "--threads-per-worker",
+        type=int,
+        default=0,
+        help=(
+            "CPU threads per worker (OMP/MKL/torch); -1 = CPU count / max-parallel; "
+            "0 = leave the defaults. CPU BLAS results are not guaranteed bit-identical "
+            "across thread counts, so validate on reference runs before enabling."
+        ),
+    )
+    parser.add_argument(
+        "--summary-every",
+        type=int,
+        default=10,
+        help="Rewrite the CSV summary after this many finished runs (and at the end).",
+    )
+    parser.add_argument(
+        "--no-memory-calibration",
+        action="store_true",
+        help="Keep the static memory estimates instead of the measured per-configuration peaks.",
+    )
+    parser.add_argument(
+        "--max-oom-retries",
+        type=int,
+        default=2,
+        help="Retry an OOM run this many times during the same invocation.",
+    )
+    parser.add_argument(
+        "--oom-backoff-factor",
+        type=float,
+        default=1.35,
+        help="Multiply the failed run's memory reservation before retrying it.",
+    )
+    parser.add_argument(
+        "--prepare-graph-cache",
+        action="store_true",
+        help=(
+            "Only prepare the inputs of --graphs, one graph at a time: generate the "
+            "initial PLM embeddings if missing and fill the prepared-graph cache, "
+            "exactly as a worker would. Run it once before a parallel suite."
+        ),
+    )
+    parser.add_argument("--prepare-graph-worker", choices=sorted(GRAPHS), help=argparse.SUPPRESS)
     parser.add_argument("--worker-config", type=Path)
     return parser.parse_args()
 
@@ -222,11 +297,37 @@ def graph_core_concepts(graph_cfg: dict) -> list[str]:
     return sorted(frame[column].dropna().astype(str).unique().tolist())
 
 
+def graph_splits_dir(graph_cfg: dict) -> Path:
+    """Resolve both the current and legacy UMLS split layouts."""
+    configured = absolute_path(graph_cfg["splits_dir"])
+    candidates = [configured]
+    if configured.name == "splits":
+        candidates.append(configured / "umls_kg_splits")
+    elif configured.name == "umls_kg_splits":
+        candidates.append(configured.parent)
+
+    required_seeds = (42, 123, 456, 789, 2024)
+    for candidate in candidates:
+        required = (
+            candidate / f"{partition}_idx_{seed}.npy"
+            for seed in required_seeds
+            for partition in ("train", "val", "test")
+        )
+        if all(path.is_file() for path in required):
+            return candidate
+    # Preserve the configured path in the eventual error message when neither
+    # layout is complete.
+    return configured
+
+
 def experiment_id(graph: str, task: str, encoder: str, decoder: str | None,
-                  channels: int, seed: int, bases: int | None) -> str:
+                  channels: int, seed: int, bases: int | None,
+                  relation_decoder: str | None = None) -> str:
     parts = [graph, task, encoder]
     if decoder:
         parts.append(f"dec-{decoder}")
+    if relation_decoder and relation_decoder != "DistMult":
+        parts.append(f"rel-{relation_decoder}")
     if bases is not None:
         parts.append(f"bases-{bases}")
     parts.extend([f"ch{channels}-{channels}", f"seed{seed}"])
@@ -242,31 +343,38 @@ def build_experiments(args) -> list[dict]:
                 for bases in bases_values:
                     decoders = [None]
                     if task == "recons_x_symmetric":
-                        decoders = [encoder]
+                        # cuGraph accelerates the RGCN encoder. There is no
+                        # CuGraphRGCN decoder in this project, so the symmetric
+                        # reconstruction decoder remains the regular RGCN.
+                        decoders = ["RGCN" if encoder == "CuGraphRGCN" else encoder]
                     elif task == "recons_x_mlp":
                         decoders = ["MLP"]
                     for decoder in decoders:
-                        for channels in args.hidden_sizes:
-                            for seed in args.seeds:
-                                num_neighbors = (
-                                    GRAPH_NUM_NEIGHBORS[graph]
-                                    if args.graph_aware_num_neighbors
-                                    else list(args.num_neighbors)
-                                )
-                                run_id = experiment_id(
-                                    graph, task, encoder, decoder, channels, seed, bases
-                                )
-                                experiments.append({
-                                    "run_id": run_id,
-                                    "graph": graph,
-                                    "task": task,
-                                    "encoder": encoder,
-                                    "decoder": decoder,
-                                    "num_bases": bases,
-                                    "channels": [channels, channels],
-                                    "seed": seed,
-                                    "num_neighbors": list(num_neighbors),
-                                })
+                        relation_decoders = args.relation_decoders if task == "recons_r" else [None]
+                        for relation_decoder in relation_decoders:
+                            for channels in args.hidden_sizes:
+                                for seed in args.seeds:
+                                    num_neighbors = (
+                                        GRAPH_NUM_NEIGHBORS[graph]
+                                        if args.graph_aware_num_neighbors
+                                        else list(args.num_neighbors)
+                                    )
+                                    run_id = experiment_id(
+                                        graph, task, encoder, decoder, channels, seed, bases,
+                                        relation_decoder=relation_decoder,
+                                    )
+                                    experiments.append({
+                                        "run_id": run_id,
+                                        "graph": graph,
+                                        "task": task,
+                                        "encoder": encoder,
+                                        "decoder": decoder,
+                                        "relation_decoder": relation_decoder,
+                                        "num_bases": bases,
+                                        "channels": [channels, channels],
+                                        "seed": seed,
+                                        "num_neighbors": list(num_neighbors),
+                                    })
     return experiments
 
 
@@ -287,6 +395,11 @@ def write_plan(path: Path, experiments: list[dict], args):
             ),
             "graph_aware_num_neighbors": args.graph_aware_num_neighbors,
             "negative_corruption_mode": "entity_only",
+            "relation_decoders": args.relation_decoders,
+            "recons_x_feature_masking": args.recons_x_feature_masking,
+            "contrastive_edge_drop_rate": args.contrastive_edge_drop_rate,
+            "contrastive_feature_mask_rate": args.contrastive_feature_mask_rate,
+            "export_best_predictions": args.export_best_predictions,
             "ontology": False,
             "save_checkpoints": False,
             "plm_model": args.plm_model,
@@ -364,6 +477,7 @@ def worker_config(experiment: dict, args, run_dir: Path) -> dict:
         "task": experiment["task"],
         "encoder": experiment["encoder"],
         "decoder": experiment["decoder"],
+        "relation_decoder": experiment.get("relation_decoder"),
         "num_bases": experiment["num_bases"],
         "channels": experiment["channels"],
         "seed": experiment["seed"],
@@ -372,13 +486,17 @@ def worker_config(experiment: dict, args, run_dir: Path) -> dict:
         "entities_path": str(embedding_root / f"{tag}_entities.pickle"),
         "edges_path": str(embedding_root / f"{tag}_predicates.pickle"),
         "core_concepts": graph_core_concepts(graph_cfg),
-        "splits_dir": str(absolute_path(graph_cfg["splits_dir"])),
+        "splits_dir": str(graph_splits_dir(graph_cfg)),
         "run_dir": str(absolute_path(run_dir)),
         "num_epochs": args.num_epochs,
         "batch_size": args.batch_size,
         "linear_probe_batch_size": args.linear_probe_batch_size,
         "num_neighbors": experiment.get("num_neighbors", args.num_neighbors),
         "dropout": args.dropout,
+        "recons_x_feature_masking": args.recons_x_feature_masking,
+        "contrastive_edge_drop_rate": args.contrastive_edge_drop_rate,
+        "contrastive_feature_mask_rate": args.contrastive_feature_mask_rate,
+        "export_best_predictions": args.export_best_predictions,
         "plm_model": args.plm_model,
         "wandb_project": args.wandb_project,
         "wandb_mode": args.wandb_mode,
@@ -428,6 +546,7 @@ def run_worker(path: Path) -> int:
                           "Recons_X" if spec["task"].startswith("recons_x") else "Contrastive"],
         "recons_r_training_mode": "all_batch_edges",
         "recons_r_target_relation_field": "predicate",
+        "recons_r_decoder": spec.get("relation_decoder") or "DistMult",
         "negative_corruption_mode": "entity_only",
         "negative_entity_sampling_scope": "batch",
         "num_neighbors": spec["num_neighbors"],
@@ -435,6 +554,9 @@ def run_worker(path: Path) -> int:
         "test_batch_size": spec["batch_size"],
         "num_epochs": spec["num_epochs"],
         "dropout": spec["dropout"],
+        "recons_x_feature_masking": bool(spec.get("recons_x_feature_masking", True)),
+        "max_masking_percentage": float(spec.get("contrastive_feature_mask_rate", 0.3)),
+        "total_drop_rate": float(spec.get("contrastive_edge_drop_rate", 0.0)),
         "lambda_onto": 0,
         "lambda_align": 0,
         "lambda_core_contrastive": 0,
@@ -451,6 +573,8 @@ def run_worker(path: Path) -> int:
         "linear_probe_splits_dir": spec["splits_dir"],
         "linear_probe_batch_size": int(spec.get("linear_probe_batch_size", 256)),
         "linear_probe_num_neighbors": spec["num_neighbors"],
+        "export_best_predictions": bool(spec.get("export_best_predictions", False)),
+        "prediction_export_dir": str(run_dir),
         "num_steps": None,
         "shuffle": False,
         "save_checkpoints": False,
@@ -463,10 +587,7 @@ def run_worker(path: Path) -> int:
             "RGCN" if spec["encoder"] == "CuGraphRGCN" else
             "GAT" if spec["encoder"] == "CuGraphGAT" else spec["encoder"]
         ],
-        "decoders": ([
-            "RGCN" if spec["encoder"] == "CuGraphRGCN" else
-            "GAT" if spec["encoder"] == "CuGraphGAT" else spec["encoder"]
-        ]
+        "decoders": ([spec["decoder"]]
                       if spec["task"] == "recons_x_symmetric" else
                      ["MLP"] if spec["task"] == "recons_x_mlp" else []),
         "message_sens": ["source_to_target"],
@@ -502,6 +623,10 @@ def run_worker(path: Path) -> int:
     original_settings = model_main.wandb.Settings
     def compatible_settings(*args, **kwargs):
         kwargs.pop("start_method", None)
+        # With wandb.require("legacy-service"), an explicit Settings object
+        # ignores WANDB_MODE (observed with wandb 0.18.7): offline/disabled runs
+        # would still go online.  Pass the requested mode explicitly.
+        kwargs.setdefault("mode", spec["wandb_mode"])
         return original_settings(*args, **kwargs)
     model_main.wandb.Settings = compatible_settings
 
@@ -515,6 +640,7 @@ def run_worker(path: Path) -> int:
             "task": spec["task"],
             "encoder": spec["encoder"],
             "decoder": spec["decoder"],
+            "relation_decoder": spec.get("relation_decoder"),
             "num_bases": spec["num_bases"],
             "channels": spec["channels"],
             "seed": spec["seed"],
@@ -601,6 +727,10 @@ def run_worker(path: Path) -> int:
         "metrics": metrics,
         "profile": profile,
     }
+    if torch.cuda.is_available():
+        # Peak memory of the PyTorch caching allocator; the scheduler uses it
+        # to calibrate the reservation of the remaining seeds of this config.
+        worker_status["peak_gpu_reserved_gb"] = torch.cuda.max_memory_reserved() / 1024 ** 3
     if error is not None:
         worker_status["error"] = error
     if profile_error is not None:
@@ -614,13 +744,20 @@ def run_worker(path: Path) -> int:
 
 def run_one(experiment: dict, args, db_path: Path, out_root: Path) -> dict:
     run_dir = absolute_path(out_root) / experiment["run_id"]
+    attempt = int(experiment.get("_attempt", 0)) + 1
+    public_experiment = {
+        key: value for key, value in experiment.items() if not key.startswith("_")
+    }
     spec_path = run_dir / "worker_spec.json"
     spec_path.parent.mkdir(parents=True, exist_ok=True)
+    # A retry must not inherit an OOM/error or peak measurement written by the
+    # previous worker attempt.
+    (run_dir / "worker_status.json").unlink(missing_ok=True)
     spec_path.write_text(
         json.dumps(worker_config(experiment, args, run_dir), ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
-    log_path = run_dir / "run.log"
+    log_path = run_dir / ("run.log" if attempt == 1 else f"run_attempt_{attempt}.log")
     # Keep worker diagnostics visible immediately in the per-run log.  Without
     # -u, output can remain buffered for several minutes during graph loading.
     command = [sys.executable, "-u", str(Path(__file__).resolve()), "--worker-config", str(spec_path)]
@@ -628,13 +765,15 @@ def run_one(experiment: dict, args, db_path: Path, out_root: Path) -> dict:
         "event": "start",
         "status": "running",
         "time": datetime.now().isoformat(timespec="seconds"),
-        **experiment,
+        "attempt": attempt,
+        **public_experiment,
         "out_dir": str(run_dir),
         "command": command,
     }
     append_jsonl(db_path, start)
+    env = worker_environment(args)
     if args.stream_output:
-        process = subprocess.run(command, cwd=REPO_ROOT)
+        process = subprocess.run(command, cwd=REPO_ROOT, env=env)
     else:
         with log_path.open("w", encoding="utf-8") as log:
             process = subprocess.run(
@@ -642,21 +781,90 @@ def run_one(experiment: dict, args, db_path: Path, out_root: Path) -> dict:
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 cwd=REPO_ROOT,
+                env=env,
             )
     metrics = extract_metrics(run_dir)
     profile = extract_profile(run_dir) if args.profile_efficiency else {}
+    peak_gpu_reserved_gb = read_peak_gpu_memory(run_dir)
+    worker_status = read_worker_status(run_dir)
     finish = {
         "event": "finish",
         "status": "completed" if process.returncode == 0 and metrics.get("metrics_found") else "failed",
         "returncode": process.returncode,
         "time": datetime.now().isoformat(timespec="seconds"),
-        **experiment,
+        "attempt": attempt,
+        **public_experiment,
         "out_dir": str(run_dir),
         "metrics": metrics,
         "profile": profile,
     }
+    if worker_status.get("error") is not None:
+        finish["error"] = worker_status["error"]
+    if peak_gpu_reserved_gb is not None:
+        finish["peak_gpu_reserved_gb"] = peak_gpu_reserved_gb
     append_jsonl(db_path, finish)
     return finish
+
+
+def worker_environment(args) -> dict:
+    """Environment of a worker; optionally caps its CPU threads."""
+    env = os.environ.copy()
+    threads = args.threads_per_worker
+    if threads == -1:
+        threads = max(1, (os.cpu_count() or 1) // max(1, args.max_parallel))
+    if threads and threads > 0:
+        for name in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+                     "NUMEXPR_NUM_THREADS", "NUMBA_NUM_THREADS"):
+            env[name] = str(threads)
+    return env
+
+
+def read_peak_gpu_memory(run_dir: Path) -> float | None:
+    status_path = run_dir / "worker_status.json"
+    try:
+        value = json.loads(status_path.read_text(encoding="utf-8")).get("peak_gpu_reserved_gb")
+    except (OSError, json.JSONDecodeError):
+        return None
+    return float(value) if value is not None else None
+
+
+def read_worker_status(run_dir: Path) -> dict:
+    status_path = run_dir / "worker_status.json"
+    try:
+        return json.loads(status_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def is_oom_record(record: dict) -> bool:
+    error = str(record.get("error") or "").lower()
+    return "outofmemory" in error or "out of memory" in error
+
+
+def memory_group(experiment: dict) -> tuple:
+    """Runs that differ only by seed share the same memory footprint."""
+    return (
+        experiment["graph"], experiment["task"], experiment["encoder"],
+        experiment.get("decoder"), experiment.get("relation_decoder"),
+        experiment.get("num_bases"), tuple(experiment["channels"]),
+        tuple(experiment.get("num_neighbors") or ()),
+    )
+
+
+# CUDA context and non-PyTorch allocations are not in max_memory_reserved().
+MEASURED_MEMORY_OVERHEAD_GB = 1.5
+MEASURED_MEMORY_SAFETY = 1.15
+
+
+def order_by_memory(pending: list[dict], estimates: dict) -> list[dict]:
+    """Largest jobs first (longest-processing-time order).
+
+    Heavy runs start early instead of forming a long tail at the end, and the
+    memory-aware scheduler fills the remaining room with the next job that
+    fits.  The order does not affect any run's result: every run is an
+    independent process with its own seed.
+    """
+    return sorted(pending, key=lambda item: -estimates[item["run_id"]])
 
 
 def gpu_memory_info() -> tuple[float, float] | None:
@@ -720,8 +928,32 @@ def run_memory_aware(
     """Run jobs whenever their estimated peak fits the current GPU budget."""
     budget_fraction = min(max(args.gpu_memory_fraction, 0.10), 0.95)
     poll_seconds = max(args.memory_poll_seconds, 0.25)
-    estimates = {experiment["run_id"]: estimated_memory_gb(experiment, args)
-                 for experiment in pending}
+
+    # Measured peaks per configuration (seeds share one footprint), including
+    # those of runs finished before a resume.
+    measured_peaks = {}
+
+    def record_peak(record):
+        peak = record.get("peak_gpu_reserved_gb")
+        if peak is None or record.get("status") != "completed":
+            return False
+        group = memory_group(record)
+        measured_peaks[group] = max(float(peak), measured_peaks.get(group, 0.0))
+        return True
+
+    def estimate_for(experiment):
+        if not args.no_memory_calibration:
+            peak = measured_peaks.get(memory_group(experiment))
+            if peak is not None:
+                return peak * MEASURED_MEMORY_SAFETY + MEASURED_MEMORY_OVERHEAD_GB
+        return estimated_memory_gb(experiment, args)
+
+    for finished_record in load_finished(db_path).values():
+        record_peak(finished_record)
+    estimates = {experiment["run_id"]: estimate_for(experiment) for experiment in pending}
+    pending[:] = order_by_memory(pending, estimates)
+    finished_since_summary = 0
+    finished_count = 0
     active = {}
     initial_info = gpu_memory_info()
     baseline_used_gb = initial_info[0] if initial_info is not None else 0.0
@@ -749,11 +981,40 @@ def run_memory_aware(
             while pending and len(active) < max(1, args.max_parallel) and launched:
                 launched = False
                 selected_index = None
-                for index, experiment in enumerate(pending):
-                    estimate = estimates[experiment["run_id"]]
-                    if used_gb + estimate <= budget_gb:
-                        selected_index = index
-                        break
+                exclusive_active = any(
+                    item["experiment"].get("_exclusive", False)
+                    for item in active.values()
+                )
+                exclusive_pending = next(
+                    (
+                        index for index, experiment in enumerate(pending)
+                        if experiment.get("_exclusive", False)
+                    ),
+                    None,
+                )
+                active_groups = {
+                    memory_group(item["experiment"]) for item in active.values()
+                }
+                if exclusive_pending is not None:
+                    # An OOM retry has priority, but starts only after all
+                    # current workers have released their GPU allocations.
+                    if not active:
+                        selected_index = exclusive_pending
+                elif not exclusive_active:
+                    for index, experiment in enumerate(pending):
+                        group = memory_group(experiment)
+                        uncalibrated = (
+                            not args.no_memory_calibration
+                            and group not in measured_peaks
+                        )
+                        if uncalibrated and group in active_groups:
+                            # Calibrate one seed before allowing parallel seeds
+                            # of the same model/task/shape configuration.
+                            continue
+                        estimate = estimates[experiment["run_id"]]
+                        if used_gb + estimate <= budget_gb:
+                            selected_index = index
+                            break
 
                 if selected_index is None:
                     if not active and pending and info is None:
@@ -771,7 +1032,7 @@ def run_memory_aware(
                     estimate = estimates[experiment["run_id"]]
                     future = pool.submit(run_one, experiment, args, db_path, args.out_root)
                     active[future] = {"experiment": experiment, "estimate": estimate}
-                    launched = True
+                    launched = not experiment.get("_exclusive", False)
                     print(
                         f"[SCHEDULER] launch {experiment['run_id']} "
                         f"estimate={estimate:.1f}GB active={len(active)} "
@@ -799,22 +1060,172 @@ def run_memory_aware(
                 return_when=concurrent.futures.FIRST_COMPLETED,
             )
             for future in done:
-                record = future.result()
-                completed_count = len(done)
+                active_item = active.pop(future)
+                experiment = active_item["experiment"]
+                try:
+                    record = future.result()
+                except Exception as exc:  # Parent-side failure must not stop the suite.
+                    public_experiment = {
+                        key: value for key, value in experiment.items()
+                        if not key.startswith("_")
+                    }
+                    record = {
+                        "event": "finish",
+                        "status": "failed",
+                        "returncode": -1,
+                        "time": datetime.now().isoformat(timespec="seconds"),
+                        "attempt": int(experiment.get("_attempt", 0)) + 1,
+                        **public_experiment,
+                        "out_dir": str(absolute_path(args.out_root) / experiment["run_id"]),
+                        "metrics": {},
+                        "profile": {},
+                        "error": f"Scheduler worker exception: {exc!r}",
+                    }
+                    append_jsonl(db_path, record)
+                finished_count += 1
                 print(
                     f"[SCHEDULER] {record['status']} {record['run_id']} "
-                    f"finished={completed_count} active={len(active) - 1} "
+                    f"finished={finished_count} active={len(active)} "
                     f"pending={len(pending)}",
                     flush=True,
                 )
-                active.pop(future, None)
-                write_summary(summary_path, list(load_finished(db_path).values()))
+
+                if is_oom_record(record):
+                    retries = int(experiment.get("_attempt", 0))
+                    if retries < max(0, args.max_oom_retries):
+                        retry = dict(experiment)
+                        retry["_attempt"] = retries + 1
+                        retry["_exclusive"] = True
+                        run_id = retry["run_id"]
+                        inflated = active_item["estimate"] * max(
+                            1.05, args.oom_backoff_factor
+                        )
+                        peak = record.get("peak_gpu_reserved_gb")
+                        if peak is not None:
+                            inflated = max(
+                                inflated,
+                                float(peak) * MEASURED_MEMORY_SAFETY
+                                + MEASURED_MEMORY_OVERHEAD_GB,
+                            )
+                        estimates[run_id] = inflated
+                        pending.append(retry)
+                        print(
+                            f"[SCHEDULER] OOM retry {retries + 1}/"
+                            f"{args.max_oom_retries} for {run_id}; "
+                            f"reserve={inflated:.1f}GB, next attempt runs alone.",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[SCHEDULER] OOM retries exhausted for "
+                            f"{record['run_id']}; continuing the suite.",
+                            flush=True,
+                        )
+
+                calibrated = record_peak(record)
+                if calibrated and pending:
+                    for experiment in pending:
+                        run_id = experiment["run_id"]
+                        measured_estimate = estimate_for(experiment)
+                        if experiment.get("_exclusive", False):
+                            estimates[run_id] = max(
+                                estimates.get(run_id, 0.0), measured_estimate
+                            )
+                        else:
+                            estimates[run_id] = measured_estimate
+                    pending[:] = order_by_memory(pending, estimates)
+                finished_since_summary += 1
+                if finished_since_summary >= max(1, args.summary_every):
+                    write_summary(summary_path, list(load_finished(db_path).values()))
+                    finished_since_summary = 0
+
+
+def run_prepare_graph(graph: str, args) -> int:
+    """Build ``graph`` exactly as ``run_worker`` -> ``main.main`` does.
+
+    Same working directory, import paths, embedding paths and constructor
+    arguments, so the embedding pickles and the prepared-graph cache written
+    here are the ones every worker then loads.  Without this step, parallel
+    workers would each generate the PLM embeddings and build the NetworkX graph
+    at the same time, racing on the same pickle files.
+    """
+    graph_cfg = GRAPHS[graph]
+    kg_path = absolute_path(graph_cfg["kg_path"])
+    embedding_root = absolute_path("outputs") / graph_cfg["embedding_dir"]
+    entities_path = embedding_root / f"{args.embedding_tag}_entities.pickle"
+    edges_path = embedding_root / f"{args.embedding_tag}_predicates.pickle"
+
+    os.chdir(SRC_MODEL)
+    sys.path.insert(0, str(REPO_ROOT))
+    sys.path.insert(0, str(SRC_MODEL))
+    sys.path.insert(0, str(REPO_ROOT / "data"))
+
+    # One preparation per graph at a time, even if several launchers start
+    # together (e.g. the standard and cugraph families of the same graph).
+    lock_dir = absolute_path("outputs") / "graph_cache"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / f"{graph}.prepare.lock"
+    while True:
+        try:
+            handle = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(handle, str(os.getpid()).encode("ascii"))
+            os.close(handle)
+            break
+        except FileExistsError:
+            print(
+                f"[PREPARE] {graph}: waiting for another preparation ({lock_path}); "
+                "delete this file if no preparation is running.",
+                flush=True,
+            )
+            time.sleep(30)
+    try:
+        from GraphDataPreparation import GraphDataPreparation
+
+        started = time.perf_counter()
+        print(f"[PREPARE] {graph}: {kg_path}", flush=True)
+        gdp = GraphDataPreparation(
+            str(entities_path),
+            str(kg_path),
+            edges_embd_path=str(edges_path),
+            is_directed=True,
+            model_name_init=args.plm_model,
+        )
+        data = gdp.prepare_graph_with_type()
+        print(
+            f"[PREPARE] {graph}: ready in {time.perf_counter() - started:.1f}s "
+            f"nodes={data.num_nodes} edges={data.edge_index.size(1)} "
+            f"embeddings={gdp.entities_embd_path}",
+            flush=True,
+        )
+    finally:
+        lock_path.unlink(missing_ok=True)
+    return 0
+
+
+def prepare_graph_caches(args) -> int:
+    """Prepare each graph in its own process (frees memory between graphs)."""
+    for graph in args.graphs:
+        command = [
+            sys.executable, "-u", str(Path(__file__).resolve()),
+            "--prepare-graph-worker", graph,
+            "--plm-model", args.plm_model,
+            "--embedding-tag", args.embedding_tag,
+        ]
+        code = subprocess.run(command, cwd=REPO_ROOT).returncode
+        if code != 0:
+            print(f"[PREPARE] {graph}: failed with exit code {code}", flush=True)
+            return code
+    return 0
 
 
 def main():
     args = parse_args()
     if args.worker_config:
         raise SystemExit(run_worker(args.worker_config))
+    if args.prepare_graph_worker:
+        raise SystemExit(run_prepare_graph(args.prepare_graph_worker, args))
+    if args.prepare_graph_cache:
+        raise SystemExit(prepare_graph_caches(args))
 
     db_path = absolute_path(args.db)
     summary_path = absolute_path(args.summary)
@@ -837,6 +1248,9 @@ def main():
     if args.memory_aware:
         run_memory_aware(pending, args, db_path, summary_path)
     else:
+        estimates = {experiment["run_id"]: estimated_memory_gb(experiment, args)
+                     for experiment in pending}
+        pending = order_by_memory(pending, estimates)
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.max_parallel)) as pool:
             futures = {
                 pool.submit(run_one, experiment, args, db_path, args.out_root): experiment
@@ -848,8 +1262,8 @@ def main():
                     f"[{index}/{len(pending)}] {record['status']} {record['run_id']}",
                     flush=True,
                 )
-                all_finished = list(load_finished(db_path).values())
-                write_summary(summary_path, all_finished)
+                if index % max(1, args.summary_every) == 0:
+                    write_summary(summary_path, list(load_finished(db_path).values()))
 
     write_summary(summary_path, list(load_finished(db_path).values()))
     print("GSSL baseline suite finished.")

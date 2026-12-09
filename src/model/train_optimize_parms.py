@@ -117,6 +117,25 @@ def _record_profile_epoch(epoch, epoch_started_at, training_finished_at,
     })
 
 
+def _accumulate_loss(total, value):
+    """``total += value.item()`` without a GPU synchronization.
+
+    The batch value is converted to float64 (exact) and added on its device,
+    in the same order as the Python float sum, so the result is identical.
+    """
+    if not torch.is_tensor(value):
+        return total + value
+    value = value.detach().to(torch.float64)
+    if torch.is_tensor(total):
+        return total + value.to(total.device)
+    return value + total
+
+
+def _loss_total_value(total):
+    """Python value of a total built by ``_accumulate_loss``."""
+    return total.item() if torch.is_tensor(total) else total
+
+
 def _filter_edges(data, edge_mask):
     data.edge_index = data.edge_index[:, edge_mask]
     if hasattr(data, "edge_type") and data.edge_type is not None:
@@ -902,10 +921,14 @@ def _restore_rng_state(state):
         torch.cuda.set_rng_state_all(state["cuda"])
 
 
-def _evaluate_preserving_train_rng(model, data, gs_path, core_concepts, gdp, config):
+def _evaluate_preserving_train_rng(model, data, gs_path, core_concepts, gdp, config,
+                                   export_preds_path=None):
     rng_state = _capture_rng_state()
     try:
-        return evaluate(model, data, gs_path, core_concepts, gdp, config)
+        return evaluate(
+            model, data, gs_path, core_concepts, gdp, config,
+            export_preds_path=export_preds_path,
+        )
     finally:
         _restore_rng_state(rng_state)
 
@@ -1172,9 +1195,23 @@ def _prefixed_metrics(prefix, metrics):
     return {f"{prefix}{key}": value for key, value in (metrics or {}).items()}
 
 
+def _snapshot_model_state(model):
+    """Keep a detached CPU snapshot without retaining duplicate GPU tensors."""
+    return {
+        key: value.detach().cpu().clone() if torch.is_tensor(value) else copy.deepcopy(value)
+        for key, value in model.state_dict().items()
+    }
+
+
 def _attach_best_loss_evaluations(model, data, gdp, device, save_file, best_metrics,
-                                  best_loss_model_state, best_loss_unsup_metrics, wandb=None, cfg=None):
+                                  best_loss_model_state, best_loss_unsup_metrics, wandb=None, cfg=None,
+                                  best_accuracy_model_state=None):
     cfg = cfg or config
+    export_predictions = bool(cfg.get("export_best_predictions", False))
+    prediction_dir = cfg.get("prediction_export_dir")
+    if export_predictions:
+        prediction_dir = prediction_dir or cfg.get("root_save_dir", ".")
+        os.makedirs(prediction_dir, exist_ok=True)
     if best_loss_model_state is not None:
         best_loss_evaluation_started_at = time.perf_counter()
         _profile_phase("best_loss_evaluation")
@@ -1182,11 +1219,16 @@ def _attach_best_loss_evaluations(model, data, gdp, device, save_file, best_metr
         if not gs_path or not os.path.exists(gs_path):
             raise FileNotFoundError(f"Best-loss unsupervised GS file not found: {cfg.get('Gs_path_no_other')}")
 
-        current_state = copy.deepcopy(model.state_dict())
+        current_state = _snapshot_model_state(model)
         model.load_state_dict(best_loss_model_state)
         try:
+            best_loss_predictions = (
+                os.path.join(prediction_dir, "predictions_best_loss.xlsx")
+                if export_predictions else None
+            )
             common_nodes_metrics = _evaluate_preserving_train_rng(
-                model, data, gs_path, cfg["core_concepts"], gdp, cfg
+                model, data, gs_path, cfg["core_concepts"], gdp, cfg,
+                export_preds_path=best_loss_predictions,
             )
         finally:
             model.load_state_dict(current_state)
@@ -1200,12 +1242,29 @@ def _attach_best_loss_evaluations(model, data, gdp, device, save_file, best_metr
             **relation_and_loss_metrics,
             "best_loss_eval_gs_path": gs_path,
         }
+        if export_predictions:
+            best_loss_unsup_metrics["predictions_file"] = best_loss_predictions
         _record_profile_phase("best_loss_evaluation", best_loss_evaluation_started_at)
 
     if best_loss_unsup_metrics:
         best_metrics.update(_prefixed_metrics("best_loss_unsup_", best_loss_unsup_metrics))
+    if export_predictions and best_accuracy_model_state is not None:
+        gs_path = _resolve_existing_path(cfg.get("Gs_path_no_other"))
+        best_accuracy_predictions = os.path.join(
+            prediction_dir, "predictions_best_accuracy.xlsx"
+        )
+        current_state = _snapshot_model_state(model)
+        model.load_state_dict(best_accuracy_model_state)
+        try:
+            _evaluate_preserving_train_rng(
+                model, data, gs_path, cfg["core_concepts"], gdp, cfg,
+                export_preds_path=best_accuracy_predictions,
+            )
+        finally:
+            model.load_state_dict(current_state)
+        best_metrics["best_accuracy_predictions_file"] = best_accuracy_predictions
     if best_loss_model_state is not None and cfg.get("run_linear_probe_on_best_loss", False):
-        current_state = copy.deepcopy(model.state_dict())
+        current_state = _snapshot_model_state(model)
         model.load_state_dict(best_loss_model_state)
         linear_probe_metrics = _run_linear_probe_on_best_loss(
             model, data, gdp, cfg, device, save_file, wandb=wandb
@@ -1526,7 +1585,7 @@ def train_GAE(model, data, optimizer, num_epochs, gdp,save_file,
     seed = _resolve_seed(seed)
 
     best_loss = float('inf')
-    best_accuracy = 0
+    best_accuracy = float("-inf")
     best_metrics = {}
     set_seed(seed)
     G_data_loader = GraphDataLoader(data, num_neighbors=config["num_neighbors"],
@@ -1620,7 +1679,7 @@ def train_DisMult(model, data, optimizer,num_epochs,gdp, save_file,device,
     seed = _resolve_seed(seed)
     best_loss = float('inf')
     best_F1 = 0
-    best_accuracy = 0
+    best_accuracy = float("-inf")
     best_metrics = {}
     best_epoch = 0
     best_loss_model_state = None
@@ -2210,15 +2269,19 @@ def train_DisMult(model, data, optimizer,num_epochs,gdp, save_file,device,
                 optimizer.step()
                 global_step += 1
                 steps_this_epoch += 1
-                total_loss += loss.item()
-                total_kg_loss += kg_loss.item()
-                total_onto_loss += onto_loss.item()
-                total_align_loss += align_loss.item()
-                total_core_contrastive_loss += core_contrastive_loss.item()
-                total_core_align_loss += core_align_loss.item()
-                total_domain_range_loss += domain_range_loss.item()
-                total_domain_range_embedding_loss += domain_range_embedding_loss.item()
-                total_onto_hierarchy_loss += onto_hierarchy_loss.item()
+                # Summed on the device in float64 (same values and order as
+                # ``+= .item()``), read back once per epoch.
+                total_loss = _accumulate_loss(total_loss, loss)
+                total_kg_loss = _accumulate_loss(total_kg_loss, kg_loss)
+                total_onto_loss = _accumulate_loss(total_onto_loss, onto_loss)
+                total_align_loss = _accumulate_loss(total_align_loss, align_loss)
+                total_core_contrastive_loss = _accumulate_loss(total_core_contrastive_loss, core_contrastive_loss)
+                total_core_align_loss = _accumulate_loss(total_core_align_loss, core_align_loss)
+                total_domain_range_loss = _accumulate_loss(total_domain_range_loss, domain_range_loss)
+                total_domain_range_embedding_loss = _accumulate_loss(
+                    total_domain_range_embedding_loss, domain_range_embedding_loss
+                )
+                total_onto_hierarchy_loss = _accumulate_loss(total_onto_hierarchy_loss, onto_hierarchy_loss)
                 main_pbar.update(1)
                 if _step_limit_reached(global_step):
                     break
@@ -2244,6 +2307,15 @@ def train_DisMult(model, data, optimizer,num_epochs,gdp, save_file,device,
                     f"reused {onto_negative_replay_cursor} negatives."
                 )
 
+            total_loss = _loss_total_value(total_loss)
+            total_kg_loss = _loss_total_value(total_kg_loss)
+            total_onto_loss = _loss_total_value(total_onto_loss)
+            total_align_loss = _loss_total_value(total_align_loss)
+            total_core_contrastive_loss = _loss_total_value(total_core_contrastive_loss)
+            total_core_align_loss = _loss_total_value(total_core_align_loss)
+            total_domain_range_loss = _loss_total_value(total_domain_range_loss)
+            total_domain_range_embedding_loss = _loss_total_value(total_domain_range_embedding_loss)
+            total_onto_hierarchy_loss = _loss_total_value(total_onto_hierarchy_loss)
             avg_loss = total_loss / max(steps_this_epoch, 1)
             avg_kg_loss = total_kg_loss / max(steps_this_epoch, 1)
             avg_onto_loss = total_onto_loss / max(steps_this_epoch, 1)
@@ -2328,7 +2400,7 @@ def train_DisMult(model, data, optimizer,num_epochs,gdp, save_file,device,
 
             if avg_loss < best_loss:
                 best_loss = avg_loss
-                best_loss_model_state = copy.deepcopy(model.state_dict())
+                best_loss_model_state = _snapshot_model_state(model)
                 best_loss_unsup_metrics = {
                     **metrics,
                     "R_accuracy": R_accuracy,
@@ -2343,7 +2415,7 @@ def train_DisMult(model, data, optimizer,num_epochs,gdp, save_file,device,
             if metrics["accuracy"] > best_accuracy:
                 best_accuracy = metrics["accuracy"]
                 best_visual_state = {
-                    "model": copy.deepcopy(model.state_dict()),
+                    "model": _snapshot_model_state(model),
                     "onto_r_decoder": copy.deepcopy(onto_r_decoder.state_dict()) if onto_r_decoder is not None else None,
                     "relation_projector": copy.deepcopy(relation_projector.state_dict()) if relation_projector is not None else None,
                     "core_projector": copy.deepcopy(core_projector.state_dict()) if core_projector is not None else None,
@@ -2407,6 +2479,7 @@ def train_DisMult(model, data, optimizer,num_epochs,gdp, save_file,device,
         best_metrics, best_loss_model_state, best_loss_unsup_metrics,
         wandb=wandb,
         cfg=config,
+        best_accuracy_model_state=(best_visual_state or {}).get("model"),
     )
     return _finalize_best_result(best_metrics, save_file)
 
@@ -2486,11 +2559,12 @@ def train_X_reconstruction(model, data ,optimizer, num_epochs, gdp, save_file,de
 
     best_loss = float('inf')
     best_F1 = 0
-    best_accuracy = 0
+    best_accuracy = float("-inf")
     best_metrics = {}
     best_epoch = 0
     best_loss_model_state = None
     best_loss_unsup_metrics = None
+    best_accuracy_model_state = None
     use_feature_masking = bool(config.get("recons_x_feature_masking", True))
     if use_feature_masking:
         print("\nmask_features...\n")
@@ -2568,12 +2642,14 @@ def train_X_reconstruction(model, data ,optimizer, num_epochs, gdp, save_file,de
                 optimizer.step()
                 global_step += 1
                 steps_this_epoch += 1
-                epoch_loss += loss.item()
-                batch_pbar.set_postfix(batch_loss=loss.item())
+                # Device-side float64 sum, read back once per epoch (identical
+                # value); the per-batch progress postfix forced a GPU sync.
+                epoch_loss = _accumulate_loss(epoch_loss, loss)
                 batch_pbar.update(1)
                 if _step_limit_reached(global_step):
                     break
             training_finished_at = time.perf_counter()
+            epoch_loss = _loss_total_value(epoch_loss)
             avg_loss = epoch_loss / max(steps_this_epoch, 1)
 
             print("Evaluation\n")
@@ -2586,7 +2662,7 @@ def train_X_reconstruction(model, data ,optimizer, num_epochs, gdp, save_file,de
             print(metrics)
             if avg_loss < best_loss:
                 best_loss = avg_loss
-                best_loss_model_state = copy.deepcopy(model.state_dict())
+                best_loss_model_state = _snapshot_model_state(model)
                 best_loss_unsup_metrics = {
                     **metrics,
                     "best_loss": avg_loss,
@@ -2597,6 +2673,7 @@ def train_X_reconstruction(model, data ,optimizer, num_epochs, gdp, save_file,de
                 print(f'Model saved with Avg Loss: {best_loss:.4f}\n')
             if metrics["accuracy"] > best_accuracy:
                 best_accuracy = metrics["accuracy"]
+                best_accuracy_model_state = _snapshot_model_state(model)
                 best_metrics = _record_best_result(metrics, save_file, epoch, status="abnormal")
                 # best_epoch = epoch
                 # save_model_with_hyperparams(model, optimizer, epoch, num_bases, out_channels, save_dir=save_dir,
@@ -2618,6 +2695,7 @@ def train_X_reconstruction(model, data ,optimizer, num_epochs, gdp, save_file,de
         best_metrics, best_loss_model_state, best_loss_unsup_metrics,
         wandb=wandb,
         cfg=config,
+        best_accuracy_model_state=best_accuracy_model_state,
     )
     return _finalize_best_result(best_metrics, save_file)
 
@@ -2775,10 +2853,11 @@ def train_GraphMAE_X_reconstruction(model, data, optimizer, num_epochs, gdp, sav
         raise ValueError("graphmae_structure_masking must be one of: random, pagerank, degree, learnable.")
 
     best_loss = float("inf")
-    best_accuracy = 0
+    best_accuracy = float("-inf")
     best_metrics = {}
     best_loss_model_state = None
     best_loss_unsup_metrics = None
+    best_accuracy_model_state = None
 
     set_seed(seed)
     data_loader = GraphDataLoader(
@@ -2866,7 +2945,7 @@ def train_GraphMAE_X_reconstruction(model, data, optimizer, num_epochs, gdp, sav
 
         if avg_loss < best_loss:
             best_loss = avg_loss
-            best_loss_model_state = copy.deepcopy(model.state_dict())
+            best_loss_model_state = _snapshot_model_state(model)
             best_loss_unsup_metrics = {
                 **metrics,
                 "best_loss": avg_loss,
@@ -2876,6 +2955,7 @@ def train_GraphMAE_X_reconstruction(model, data, optimizer, num_epochs, gdp, sav
             print(f"Model saved with Avg Loss: {best_loss:.4f}\n")
         if metrics["accuracy"] > best_accuracy:
             best_accuracy = metrics["accuracy"]
+            best_accuracy_model_state = _snapshot_model_state(model)
             best_metrics = _record_best_result(metrics, save_file, epoch, status="abnormal")
             save_model(model, optimizer, epoch, save_dir=save_dir, file_name=save_file, is_best_acc=True)
             print(f"Model saved with Accuracy: {best_accuracy:.4f}\n")
@@ -2897,6 +2977,7 @@ def train_GraphMAE_X_reconstruction(model, data, optimizer, num_epochs, gdp, sav
         best_metrics, best_loss_model_state, best_loss_unsup_metrics,
         wandb=wandb,
         cfg=config,
+        best_accuracy_model_state=best_accuracy_model_state,
     )
     return _finalize_best_result(best_metrics, save_file)
 
@@ -2909,10 +2990,11 @@ def train_Contrastive(model, data, optimizer, num_epochs, gdp, save_file,
     seed = _resolve_seed(seed)
     set_seed(seed)
     best_loss = float('inf')
-    best_accuracy = 0
+    best_accuracy = float("-inf")
     best_metrics = {}
     best_loss_model_state = None
     best_loss_unsup_metrics = None
+    best_accuracy_model_state = None
 
     #print("\n--- Preparing views for contrastive learning ---\n")
     #masked_features_data = view_partial_features_masking(data, max_masking_percentage=config["max_masking_percentage"])
@@ -2982,15 +3064,16 @@ def train_Contrastive(model, data, optimizer, num_epochs, gdp, save_file,
                 optimizer.step()
                 global_step += 1
                 steps_this_epoch += 1
-                loss_value = c_loss.detach().item()
-                total_loss += loss_value
+                # Device-side float64 sum, read back once per epoch (identical
+                # value); the per-batch progress postfix forced a GPU sync.
+                total_loss = _accumulate_loss(total_loss, c_loss)
 
-                pbar.set_postfix(loss=loss_value)
                 pbar.update(1)
                 if _step_limit_reached(global_step):
                     break
 
         training_finished_at = time.perf_counter()
+        total_loss = _loss_total_value(total_loss)
         avg_loss = total_loss / max(steps_this_epoch, 1)
 
         print("\n--- Evaluation ---")
@@ -3003,7 +3086,7 @@ def train_Contrastive(model, data, optimizer, num_epochs, gdp, save_file,
 
         if avg_loss < best_loss:
             best_loss = avg_loss
-            best_loss_model_state = copy.deepcopy(model.state_dict())
+            best_loss_model_state = _snapshot_model_state(model)
             best_loss_unsup_metrics = {
                 **metrics,
                 "best_loss": avg_loss,
@@ -3014,6 +3097,7 @@ def train_Contrastive(model, data, optimizer, num_epochs, gdp, save_file,
 
         if metrics["accuracy"] > best_accuracy:
             best_accuracy = metrics["accuracy"]
+            best_accuracy_model_state = _snapshot_model_state(model)
             best_metrics = _record_best_result(metrics, save_file, epoch, status="abnormal")
             save_model(model, optimizer, epoch, save_dir=save_dir, file_name=save_file, is_best_acc=True)
             print(f"Model saved with best accuracy: {best_accuracy:.4f}")
@@ -3037,6 +3121,7 @@ def train_Contrastive(model, data, optimizer, num_epochs, gdp, save_file,
         best_metrics, best_loss_model_state, best_loss_unsup_metrics,
         wandb=wandb,
         cfg=config,
+        best_accuracy_model_state=best_accuracy_model_state,
     )
     return _finalize_best_result(best_metrics, save_file)
 

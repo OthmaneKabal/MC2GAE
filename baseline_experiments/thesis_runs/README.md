@@ -1,0 +1,41 @@
+# UMLS Thesis Runs
+
+This directory contains separate clean and noisy UMLS launchers. Each launcher
+requires one independent encoder family:
+
+- `--family standard`: GCN, GAT, TransGCN-attn, and RotatEGCN-attn;
+- `--family cugraph`: CuGraphRGCN with 10 bases.
+
+Both families use:
+
+- 50 epochs;
+- hidden sizes 256, 384, and 512;
+- seeds 0, 42, and 123;
+- DistMult for relation reconstruction;
+- symmetric and MLP feature decoders;
+- full Recons_R and Recons_X without masking;
+- contrastive views with balanced 30% edge dropping and the existing maximum
+  30% per-node partial-feature masking;
+- best-loss and best-accuracy prediction exports;
+- timing and CPU/GPU resource profiling.
+
+The graph-specific fanouts are `[336, 168]` for clean UMLS and `[38, 19]` for
+noisy UMLS. Outputs are isolated under
+`final_thesis_output/<graph>/<family>`. Completed runs are skipped on restart;
+failed runs remain eligible, and OOM runs are retried alone without stopping
+the suite.
+
+Before the suite, each launcher prepares the graph once (`--prepare`, on by
+default): missing initial PLM embeddings are generated and the prepared-graph
+cache (`outputs/graph_cache/`) is filled, so parallel workers only load them.
+Worker output goes to each run's `run.log` (`--stream-output` to show it in
+the terminal instead). CPU thread counts are left at their defaults
+(`--threads-per-worker 0`) so results stay bit-identical. W&B runs online and
+needs a valid `WANDB_API_KEY` or a prior `wandb login`.
+
+Examples:
+
+```bash
+python -u baseline_experiments/thesis_runs/run_umls_clean.py --family standard
+python -u baseline_experiments/thesis_runs/run_umls_clean.py --family cugraph
+```
