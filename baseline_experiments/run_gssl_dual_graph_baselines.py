@@ -88,6 +88,20 @@ GRAPHS = {
         "embedding_dir": "dbpedia_174_kg_tdg",
         "splits_dir": "data/UMLS/splits/dbpedia_174_splits",
     },
+    "dbpedia_final_clean": {
+        "dataset": "dbpedia_final_clean",
+        "kg_path": "data/dbpedia_final_KG/final_version/dbpedia_clean.json",
+        "gs_path": "data/dbpedia_174/GS_dbpedia_174.xlsx",
+        "embedding_dir": "dbpedia_final_clean",
+        "splits_dir": "data/UMLS/splits/dbpedia_174_splits",
+    },
+    "dbpedia_final_noisy": {
+        "dataset": "dbpedia_final_noisy",
+        "kg_path": "data/dbpedia_final_KG/final_version/dbpedia_noisy.json",
+        "gs_path": "data/dbpedia_174/GS_dbpedia_174.xlsx",
+        "embedding_dir": "dbpedia_final_noisy",
+        "splits_dir": "data/UMLS/splits/dbpedia_174_splits",
+    },
 }
 
 GRAPH_NUM_NEIGHBORS = {
@@ -95,6 +109,8 @@ GRAPH_NUM_NEIGHBORS = {
     "biomed_noisy": [19, 19],
     "dbpedia_clean": [136, 136],
     "dbpedia_noisy": [38, 38],
+    "dbpedia_final_clean": [136, 136],
+    "dbpedia_final_noisy": [38, 38],
 }
 
 TASKS = ("recons_r", "recons_x_symmetric", "recons_x_mlp", "contrastive")
@@ -305,6 +321,10 @@ def graph_splits_dir(graph_cfg: dict) -> Path:
         candidates.append(configured / "umls_kg_splits")
     elif configured.name == "umls_kg_splits":
         candidates.append(configured.parent)
+    if configured.name == "dbpedia_174_splits":
+        candidates.append(
+            REPO_ROOT / "data" / "UMLS_old" / "splits" / "dbpedia_174_splits"
+        )
 
     required_seeds = (42, 123, 456, 789, 2024)
     for candidate in candidates:

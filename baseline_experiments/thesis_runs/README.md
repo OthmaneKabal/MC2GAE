@@ -1,6 +1,6 @@
-# UMLS Thesis Runs
+# Final Thesis Runs
 
-This directory contains separate clean and noisy UMLS launchers. Each launcher
+This directory contains separate clean and noisy UMLS/DBpedia launchers. Each launcher
 requires one independent encoder family:
 
 - `--family standard`: GCN, GAT, TransGCN-attn, and RotatEGCN-attn;
@@ -20,7 +20,9 @@ Both families use:
 - timing and CPU/GPU resource profiling.
 
 The graph-specific fanouts are `[336, 168]` for clean UMLS and `[38, 19]` for
-noisy UMLS. Outputs are isolated under
+noisy UMLS, plus `[272, 136]` for clean DBpedia and `[76, 38]` for noisy
+DBpedia. CuGraphRGCN uses 10 bases on UMLS, 20 on clean DBpedia (298
+relations), and 50 on noisy DBpedia (2,683 relations). Outputs are isolated under
 `final_thesis_output/<graph>/<family>`. Completed runs are skipped on restart;
 failed runs remain eligible, and OOM runs are retried alone without stopping
 the suite.
@@ -38,4 +40,6 @@ Examples:
 ```bash
 python -u baseline_experiments/thesis_runs/run_umls_clean.py --family standard
 python -u baseline_experiments/thesis_runs/run_umls_clean.py --family cugraph
+python -u baseline_experiments/thesis_runs/run_dbpedia_clean.py --family standard
+python -u baseline_experiments/thesis_runs/run_dbpedia_clean.py --family cugraph
 ```

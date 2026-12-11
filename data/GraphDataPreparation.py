@@ -212,9 +212,13 @@ class GraphDataPreparation:
             edge_embeddings = u.read_pickle_file(edges_path) if edges_path else None
             return entities_embeddings, edge_embeddings
 
-        entities_path, edges_path = self._default_embedding_paths()
-        self.entities_embd_path = entities_path
-        self.edges_embd_path = edges_path
+        # Runners pass absolute cache paths to isolate embeddings per graph.
+        # Keep those paths when the files do not exist yet so a similarly
+        # named legacy KG cannot silently supply stale embeddings.
+        if not (entities_path and os.path.isabs(entities_path)):
+            entities_path, edges_path = self._default_embedding_paths()
+            self.entities_embd_path = entities_path
+            self.edges_embd_path = edges_path
 
         entities_exist = self._path_exists(entities_path)
         edges_exist = self._path_exists(edges_path)
@@ -588,7 +592,10 @@ class GraphDataPreparation:
         edges_ok = self._path_exists(self.edges_embd_path) if self.edges_embd_path else True
         if self._path_exists(self.entities_embd_path) and edges_ok:
             return self.entities_embd_path, self.edges_embd_path
-        entities_path, edges_path = self._default_embedding_paths()
+        entities_path = self.entities_embd_path
+        edges_path = self.edges_embd_path
+        if not (entities_path and os.path.isabs(entities_path)):
+            entities_path, edges_path = self._default_embedding_paths()
         if self._path_exists(entities_path) and self._path_exists(edges_path):
             return entities_path, edges_path
         return None

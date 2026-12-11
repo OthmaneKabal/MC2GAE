@@ -1,4 +1,4 @@
-"""Shared launcher for the clean/noisy UMLS thesis experiment matrices."""
+"""Shared launcher for the final UMLS and DBpedia thesis matrices."""
 
 from __future__ import annotations
 
@@ -23,11 +23,29 @@ GRAPH_SETTINGS = {
         "output_name": "umls_clean",
         "num_neighbors": [336, 168],
         "parallel_ceiling": {"standard": 8, "cugraph": 8},
+        "rgcn_bases": 10,
+        "wandb_project": "Thesis_UMLS_GSSL",
     },
     "biomed_noisy": {
         "output_name": "umls_noisy",
         "num_neighbors": [38, 19],
         "parallel_ceiling": {"standard": 12, "cugraph": 16},
+        "rgcn_bases": 10,
+        "wandb_project": "Thesis_UMLS_GSSL",
+    },
+    "dbpedia_final_clean": {
+        "output_name": "dbpedia_clean",
+        "num_neighbors": [272, 136],
+        "parallel_ceiling": {"standard": 4, "cugraph": 8},
+        "rgcn_bases": 20,
+        "wandb_project": "Thesis_DBPedia_GSSL",
+    },
+    "dbpedia_final_noisy": {
+        "output_name": "dbpedia_noisy",
+        "num_neighbors": [76, 38],
+        "parallel_ceiling": {"standard": 8, "cugraph": 12},
+        "rgcn_bases": 50,
+        "wandb_project": "Thesis_DBPedia_GSSL",
     },
 }
 
@@ -50,7 +68,7 @@ def parse_args(graph: str):
         help="Hard worker ceiling; memory measurements choose the actual count.",
     )
     parser.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
-    parser.add_argument("--wandb-project", default="Thesis_UMLS_GSSL")
+    parser.add_argument("--wandb-project", default=settings["wandb_project"])
     parser.add_argument(
         "--threads-per-worker",
         type=int,
@@ -108,7 +126,7 @@ def build_command(graph: str, args) -> list[str]:
         "--encoders", *ENCODER_FAMILIES[args.family],
         "--hidden-sizes", "256", "384", "512",
         "--seeds", "0", "42", "123",
-        "--rgcn-bases", "10",
+        "--rgcn-bases", str(settings["rgcn_bases"]),
         "--relation-decoders", "DistMult",
         "--num-epochs", "50",
         "--batch-size", "1024",
