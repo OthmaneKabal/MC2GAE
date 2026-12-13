@@ -130,8 +130,11 @@ class GraphDataPreparation:
         self.emb_dim = emb_dim
         self.random_embd_seed = 42
         if isinstance(model_name_init, str) and model_name_init.startswith("random_"):
+            random_parts = model_name_init.split("_")
             self.model_name_init = "random"
-            self.random_embd_seed = int(model_name_init.split("_", 1)[1])
+            self.random_embd_seed = int(random_parts[1])
+            if len(random_parts) >= 3:
+                self.emb_dim = int(random_parts[2])
         self.built_graph = None
         self.nxGraph = None
         self.nodes_index = None

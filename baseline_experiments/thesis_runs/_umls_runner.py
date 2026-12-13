@@ -68,7 +68,19 @@ def parse_args(graph: str):
         help="Hard worker ceiling; memory measurements choose the actual count.",
     )
     parser.add_argument("--wandb-mode", choices=["online", "offline", "disabled"], default="online")
-    parser.add_argument("--wandb-project", default=settings["wandb_project"])
+    parser.add_argument("--wandb-project", default=None)
+    parser.add_argument(
+        "--initialization",
+        choices=["minilm", "random"],
+        default="minilm",
+        help="Initial node/relation features. Random uses a fixed 384-D matrix.",
+    )
+    parser.add_argument(
+        "--random-embedding-seed",
+        type=int,
+        default=42,
+        help="Seed shared by all runs when --initialization random is selected.",
+    )
     parser.add_argument(
         "--threads-per-worker",
         type=int,
@@ -110,13 +122,31 @@ def parse_args(graph: str):
     args = parser.parse_args()
     if args.max_parallel is None:
         args.max_parallel = settings["parallel_ceiling"][args.family]
+    if args.wandb_project is None:
+        args.wandb_project = settings["wandb_project"]
+        if args.initialization == "random":
+            args.wandb_project += "_Random"
     return args
 
 
 def build_command(graph: str, args) -> list[str]:
     settings = GRAPH_SETTINGS[graph]
-    output = OUTPUT_ROOT / settings["output_name"] / args.family
+    initialization_dir = (
+        "minilm" if args.initialization == "minilm"
+        else f"random_seed{args.random_embedding_seed}"
+    )
+    # Keep the existing MiniLM layout stable for already-running suites.
+    output = OUTPUT_ROOT / settings["output_name"]
+    if args.initialization == "random":
+        output /= initialization_dir
+    output /= args.family
     output.mkdir(parents=True, exist_ok=True)
+    if args.initialization == "random":
+        plm_model = f"random_{args.random_embedding_seed}_384"
+        embedding_tag = f"random_seed{args.random_embedding_seed}_dim384"
+    else:
+        plm_model = "sentence-transformers/all-MiniLM-L6-v2"
+        embedding_tag = "sentence-transformers_all-MiniLM-L6-v2"
     command = [
         sys.executable,
         "-u",
@@ -139,6 +169,8 @@ def build_command(graph: str, args) -> list[str]:
         "--export-best-predictions",
         "--profile-efficiency",
         "--profile-sample-seconds", str(args.profile_sample_seconds),
+        "--plm-model", plm_model,
+        "--embedding-tag", embedding_tag,
         "--threads-per-worker", str(args.threads_per_worker),
         "--max-parallel", str(args.max_parallel),
         "--max-oom-retries", str(args.max_oom_retries),
@@ -168,6 +200,7 @@ def run(graph: str) -> int:
     run_count = len(ENCODER_FAMILIES[args.family]) * len(TASKS) * 3 * 3
     print(
         f"Launching {graph}/{args.family}: {run_count} runs, "
+        f"initialization={args.initialization}, "
         f"fanout={settings['num_neighbors']}, "
         f"max_parallel_ceiling={args.max_parallel}, memory_aware={args.memory_aware}",
         flush=True,
@@ -177,6 +210,16 @@ def run(graph: str) -> int:
             sys.executable, "-u", str(BASE_RUNNER),
             "--graphs", graph,
             "--prepare-graph-cache",
+            "--plm-model", (
+                f"random_{args.random_embedding_seed}_384"
+                if args.initialization == "random"
+                else "sentence-transformers/all-MiniLM-L6-v2"
+            ),
+            "--embedding-tag", (
+                f"random_seed{args.random_embedding_seed}_dim384"
+                if args.initialization == "random"
+                else "sentence-transformers_all-MiniLM-L6-v2"
+            ),
         ]
         print(f"Preparing {graph} inputs once before the suite...", flush=True)
         code = subprocess.call(prepare, cwd=REPO_ROOT)
