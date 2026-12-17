@@ -25,13 +25,13 @@ all model seeds, and stores its embeddings/results under separate
 `random_seed42` directories. Override the feature seed with
 `--random-embedding-seed`.
 
-The graph-specific fanouts are `[336, 168]` for clean UMLS and `[38, 19]` for
-noisy UMLS, plus `[272, 136]` for clean DBpedia and `[76, 38]` for noisy
-DBpedia. CuGraphRGCN uses 10 bases on UMLS, 20 on clean DBpedia (298
-relations), and 50 on noisy DBpedia (2,683 relations). Outputs are isolated under
-`final_thesis_output/<graph>/<family>`. Completed runs are skipped on restart;
-failed runs remain eligible, and OOM runs are retried alone without stopping
-the suite.
+The graph-specific fanouts are `[336, 168]` for clean UMLS, `[38, 19]` for
+noisy UMLS, `[60, 30]` for KGGEN, `[272, 136]` for clean DBpedia, and
+`[76, 38]` for noisy DBpedia. CuGraphRGCN uses 10 bases on UMLS, 50 on KGGEN,
+20 on clean DBpedia (298 relations), and 50 on noisy DBpedia (2,683 relations).
+Outputs are isolated under `final_thesis_output/<graph>/<family>`. Completed
+runs are skipped on restart; failed runs remain eligible, and OOM runs are
+retried alone without stopping the suite.
 
 Before the suite, each launcher prepares the graph once (`--prepare`, on by
 default): missing initial PLM embeddings are generated and the prepared-graph
@@ -46,6 +46,8 @@ Examples:
 ```bash
 python -u baseline_experiments/thesis_runs/run_umls_clean.py --family standard
 python -u baseline_experiments/thesis_runs/run_umls_clean.py --family cugraph
+python -u baseline_experiments/thesis_runs/run_kggen.py --family standard
+python -u baseline_experiments/thesis_runs/run_kggen.py --family cugraph
 python -u baseline_experiments/thesis_runs/run_dbpedia_clean.py --family standard
 python -u baseline_experiments/thesis_runs/run_dbpedia_clean.py --family cugraph
 python -u baseline_experiments/thesis_runs/run_dbpedia_clean.py --family standard --initialization random

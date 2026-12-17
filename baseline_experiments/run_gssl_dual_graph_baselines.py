@@ -74,6 +74,14 @@ GRAPHS = {
         "core_concepts": BIOMEDICAL_CORE_CONCEPTS,
         "splits_dir": "data/UMLS/splits",
     },
+    "kggen": {
+        "dataset": "KG_GEN_kg",
+        "kg_path": "data/UMLS/final_biomed_data/KG_GEN_kg.json",
+        "gs_path": "data/UMLS/common_nodes.xlsx",
+        "embedding_dir": "KG_GEN_kg",
+        "core_concepts": BIOMEDICAL_CORE_CONCEPTS,
+        "splits_dir": "data/UMLS/splits",
+    },
     "dbpedia_clean": {
         "dataset": "DBpedia_174_clean_kg",
         "kg_path": "data/dbpedia_174/DBpedia_174_clean_kg.json",
@@ -107,6 +115,7 @@ GRAPHS = {
 GRAPH_NUM_NEIGHBORS = {
     "biomed_clean": [168, 168],
     "biomed_noisy": [19, 19],
+    "kggen": [30, 30],
     "dbpedia_clean": [136, 136],
     "dbpedia_noisy": [38, 38],
     "dbpedia_final_clean": [136, 136],
