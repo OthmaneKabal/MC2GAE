@@ -512,11 +512,29 @@ def evaluate_classification(gs_path, classifications, export_preds_path = None):
     """
     # Charger le fichier GS et obtenir les labels
     gold_standard_labels = load_gold_standard_labels(gs_path)
+    # A GS term can be absent after graph preprocessing (for example, when its
+    # only triple is a removed self-loop). Evaluate only terms for which the
+    # graph encoder could produce an embedding, and report every exclusion.
+    available_terms = set(classifications)
+    term_strings = gold_standard_labels['term'].astype(str)
+    available_mask = term_strings.isin(available_terms)
+    missing_terms = term_strings[~available_mask].tolist()
+    if missing_terms:
+        print(
+            "Evaluation excludes "
+            f"{len(missing_terms)} GS term(s) absent from the prepared graph: "
+            + ", ".join(missing_terms)
+        )
+    gold_standard_labels = gold_standard_labels.loc[available_mask].copy()
+    if gold_standard_labels.empty:
+        raise ValueError(
+            "Evaluation found no gold-standard terms in the prepared graph."
+        )
     # Extraire les labels réels et les prédictions, en les convertissant en chaînes de caractères
     true_labels = gold_standard_labels['label'].astype(str).values
     terms = gold_standard_labels['term'].astype(str).values
 
-    predicted_labels = [str(classifications[term]['class']) for term in gold_standard_labels['term']]
+    predicted_labels = [str(classifications[term]['class']) for term in terms]
     # Calcul des métriques
     #
     # from sklearn.metrics import classification_report

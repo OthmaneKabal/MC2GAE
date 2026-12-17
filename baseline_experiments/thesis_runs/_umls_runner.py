@@ -37,7 +37,7 @@ GRAPH_SETTINGS = {
         "output_name": "kggen",
         "num_neighbors": [60, 30],
         "parallel_ceiling": {"standard": 8, "cugraph": 12},
-        "rgcn_bases": 50,
+        "rgcn_bases": 10,
         "wandb_project": "Thesis_KGGEN_GSSL",
     },
     "dbpedia_final_clean": {
